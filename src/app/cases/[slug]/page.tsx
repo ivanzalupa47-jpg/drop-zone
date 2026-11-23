@@ -7,9 +7,9 @@ import {
 import { CaseOpeningArena } from '@/components/cases/CaseOpeningArena';
 
 interface CasePageProps {
-  params: {
+  params: Promise<{
     slug: string;
-  };
+  }>;
 }
 
 export async function generateStaticParams() {
@@ -18,7 +18,8 @@ export async function generateStaticParams() {
 }
 
 export default async function CasePage({ params }: CasePageProps) {
-  const caseBox = await getCaseBySlug(params.slug);
+  const { slug } = await params;
+  const caseBox = await getCaseBySlug(slug);
 
   if (!caseBox) {
     notFound();

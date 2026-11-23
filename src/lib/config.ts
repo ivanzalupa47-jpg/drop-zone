@@ -1,10 +1,31 @@
 import { RarityTier } from '@/types';
 
+export function assertDemoModeActive(
+  env: Record<string, string | undefined> = process.env
+): true {
+  const serverFlag = env.DEMO_MODE?.trim();
+  const publicFlag = env.NEXT_PUBLIC_DEMO_MODE?.trim();
+
+  if (serverFlag && serverFlag.toLowerCase() !== 'true') {
+    throw new Error(
+      'DEMO_MODE_BYPASS_BLOCKED: Платформа DROP ZONE работает исключительно в режиме DEMO_MODE=true. Отключение демо-режима и реальные денежные операции запрещены.'
+    );
+  }
+
+  if (publicFlag && publicFlag.toLowerCase() !== 'true') {
+    throw new Error(
+      'DEMO_MODE_BYPASS_BLOCKED: NEXT_PUBLIC_DEMO_MODE должен быть установлен в "true". Отключение демо-режима запрещено.'
+    );
+  }
+
+  return true;
+}
+
 export const APP_CONFIG = {
   appName: process.env.NEXT_PUBLIC_APP_NAME || 'DROP ZONE',
-  demoMode:
-    (process.env.DEMO_MODE ?? process.env.NEXT_PUBLIC_DEMO_MODE ?? 'true') !==
-    'false',
+  get demoMode(): true {
+    return assertDemoModeActive();
+  },
   currencySymbol: 'DZ',
   currencyLabel: 'Демо-кредиты',
   initialDemoBalance: 5000,
