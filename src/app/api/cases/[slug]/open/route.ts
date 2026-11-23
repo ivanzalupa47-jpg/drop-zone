@@ -1,15 +1,21 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { InventoryStatus } from '@prisma/client';
-import { attachSessionCookie, getOrCreateDemoUser } from '@/lib/auth-session';
-import { runDbTransaction } from '@/lib/prisma';
+import { requireActiveDemoUser } from '@/lib/auth-session';
+import { runUserMutationTransaction } from '@/lib/prisma';
+import {
+  enforceRateLimitResponse,
+  guardStateMutatingRequest,
+} from '@/lib/security';
 import {
   generateServerCaseSpin,
-  readIdempotencyKey,
+  parseIdempotencyKey,
   withIdempotency,
 } from '@/lib/server-game-engine';
 import { serializeInventoryItem, serializeLiveDrop } from '@/lib/serializers';
 
 export const dynamic = 'force-dynamic';
+
+const CASE_SLUG_RE = /^[a-z0-9-]{1,64}$/;
 
 interface RouteContext {
   params: {
@@ -18,21 +24,67 @@ interface RouteContext {
 }
 
 export async function POST(req: NextRequest, { params }: RouteContext) {
-  const slug = params.slug?.trim();
-  if (!slug || slug.length > 64) {
+  const guardError = guardStateMutatingRequest(req);
+  if (guardError) return guardError;
+
+  const slug = params.slug?.trim() ?? '';
+  if (!CASE_SLUG_RE.test(slug)) {
     return NextResponse.json(
-      { error: 'INVALID_CASE_SLUG', message: 'Некорректный идентификатор кейса' },
+      {
+        error: 'INVALID_CASE_SLUG',
+        message: 'Некорректный идентификатор кейса',
+      },
       { status: 400 }
     );
   }
 
-  const { user, cookieToSet } = await getOrCreateDemoUser(req);
-  const idempotencyKey = readIdempotencyKey(req);
+  const idemParsed = parseIdempotencyKey(req);
+  if (!idemParsed.ok) return idemParsed.response;
 
-  const txResult = await runDbTransaction(async (tx) =>
+  const rawBody = await req.text();
+  if (rawBody.trim().length > 0) {
+    try {
+      const parsed = JSON.parse(rawBody) as unknown;
+      if (
+        typeof parsed !== 'object' ||
+        parsed === null ||
+        Array.isArray(parsed) ||
+        Object.keys(parsed).length > 0
+      ) {
+        return NextResponse.json(
+          {
+            error: 'UNEXPECTED_BODY_FIELDS',
+            message:
+              'Клиентские параметры открытия кейса не принимаются — расчёт выполняется строго на сервере',
+          },
+          { status: 400 }
+        );
+      }
+    } catch {
+      return NextResponse.json(
+        { error: 'INVALID_JSON', message: 'Некорректный формат JSON' },
+        { status: 400 }
+      );
+    }
+  }
+
+  const auth = await requireActiveDemoUser(req);
+  if (!auth.ok) return auth.response;
+
+  const { user } = auth;
+
+  const rl = enforceRateLimitResponse({
+    scope: 'case-open',
+    subject: user.id,
+    limit: 60,
+    windowMs: 60_000,
+  });
+  if (rl) return rl;
+
+  const txResult = await runUserMutationTransaction(user.id, async (tx) =>
     withIdempotency(tx, {
       userId: user.id,
-      key: idempotencyKey,
+      key: idemParsed.key,
       action: `OPEN_CASE:${slug}`,
       execute: async () => {
         const dbCase = await tx.case.findUnique({
@@ -132,9 +184,8 @@ export async function POST(req: NextRequest, { params }: RouteContext) {
     })
   );
 
-  const res = NextResponse.json(
+  return NextResponse.json(
     { ...txResult.body, replayed: txResult.replayed },
     { status: txResult.statusCode }
   );
-  return attachSessionCookie(res, cookieToSet);
 }

@@ -1,53 +1,110 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { APP_CONFIG } from '@/lib/config';
-import { attachSessionCookie, getOrCreateDemoUser } from '@/lib/auth-session';
-import { runDbTransaction } from '@/lib/prisma';
-import { readIdempotencyKey, withIdempotency } from '@/lib/server-game-engine';
+import { requireActiveDemoUser } from '@/lib/auth-session';
+import { runUserMutationTransaction } from '@/lib/prisma';
+import {
+  enforceRateLimitResponse,
+  guardStateMutatingRequest,
+} from '@/lib/security';
+import {
+  parseIdempotencyKey,
+  withIdempotency,
+} from '@/lib/server-game-engine';
 
 export const dynamic = 'force-dynamic';
 
 const ALLOWED_DEMO_PACKS = new Set([1500, 2500, 10000]);
 const MAX_DEMO_BALANCE = 250_000;
+const ALLOWED_BODY_KEYS = new Set(['amount']);
 
 interface RefillBody {
   amount?: unknown;
 }
 
 export async function POST(req: NextRequest) {
-  if (!APP_CONFIG.demoMode) {
-    return NextResponse.json(
-      { error: 'DEMO_MODE_DISABLED', message: 'Демо-режим отключён' },
-      { status: 403 }
-    );
-  }
+  const guardError = guardStateMutatingRequest(req);
+  if (guardError) return guardError;
+
+  const idemParsed = parseIdempotencyKey(req);
+  if (!idemParsed.ok) return idemParsed.response;
 
   let requestedAmount: number = APP_CONFIG.freeRefillAmount;
-  try {
-    const body = (await req.json()) as RefillBody;
-    if (typeof body.amount === 'number') {
+  const rawText = await req.text();
+
+  if (rawText.trim().length > 0) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      return NextResponse.json(
+        { error: 'INVALID_JSON', message: 'Некорректный формат JSON' },
+        { status: 400 }
+      );
+    }
+
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return NextResponse.json(
+        { error: 'INVALID_PAYLOAD', message: 'Ожидается JSON-объект' },
+        { status: 400 }
+      );
+    }
+
+    for (const k of Object.keys(parsed)) {
+      if (!ALLOWED_BODY_KEYS.has(k)) {
+        return NextResponse.json(
+          {
+            error: 'UNEXPECTED_BODY_FIELDS',
+            message: `Недопустимое поле в запросе пополнения: ${k}`,
+          },
+          { status: 400 }
+        );
+      }
+    }
+
+    const body = parsed as RefillBody;
+    if (body.amount !== undefined) {
+      if (typeof body.amount !== 'number' || !Number.isInteger(body.amount)) {
+        return NextResponse.json(
+          {
+            error: 'INVALID_DEMO_PACK',
+            message:
+              'Допустимы только стандартные целочисленные демо-пакеты: 1500, 2500 или 10000 DZ',
+          },
+          { status: 400 }
+        );
+      }
       requestedAmount = body.amount;
     }
-  } catch {
-    // empty body defaults to APP_CONFIG.freeRefillAmount (2500)
   }
 
   if (!ALLOWED_DEMO_PACKS.has(requestedAmount)) {
     return NextResponse.json(
       {
         error: 'INVALID_DEMO_PACK',
-        message: 'Допустимы только стандартные демо-пакеты: 1500, 2500 или 10000 DZ',
+        message:
+          'Допустимы только стандартные демо-пакеты: 1500, 2500 или 10000 DZ',
       },
       { status: 400 }
     );
   }
 
-  const { user, cookieToSet } = await getOrCreateDemoUser(req);
-  const idempotencyKey = readIdempotencyKey(req);
+  const auth = await requireActiveDemoUser(req);
+  if (!auth.ok) return auth.response;
 
-  const txResult = await runDbTransaction(async (tx) =>
+  const { user } = auth;
+
+  const rl = enforceRateLimitResponse({
+    scope: 'demo-refill',
+    subject: user.id,
+    limit: 15,
+    windowMs: 60_000,
+  });
+  if (rl) return rl;
+
+  const txResult = await runUserMutationTransaction(user.id, async (tx) =>
     withIdempotency(tx, {
       userId: user.id,
-      key: idempotencyKey,
+      key: idemParsed.key,
       action: `DEMO_REFILL:${requestedAmount}`,
       execute: async () => {
         const current = await tx.user.findUniqueOrThrow({
@@ -79,9 +136,8 @@ export async function POST(req: NextRequest) {
     })
   );
 
-  const res = NextResponse.json(
+  return NextResponse.json(
     { ...txResult.body, replayed: txResult.replayed },
     { status: txResult.statusCode }
   );
-  return attachSessionCookie(res, cookieToSet);
 }

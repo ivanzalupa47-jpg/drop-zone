@@ -59,7 +59,13 @@ async function applyMigrations() {
       const checksum = crypto.createHash('sha256').update(sql).digest('hex');
 
       if (appliedMap.has(dirName)) {
-        console.log(`[migrate] Already applied: ${dirName}`);
+        const recordedChecksum = appliedMap.get(dirName);
+        if (recordedChecksum !== checksum) {
+          throw new Error(
+            `Checksum mismatch for applied migration "${dirName}": expected ${recordedChecksum}, found ${checksum}`
+          );
+        }
+        console.log(`[migrate] Already applied (verified): ${dirName}`);
         continue;
       }
 

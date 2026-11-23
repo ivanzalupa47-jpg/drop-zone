@@ -1,15 +1,23 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { InventoryStatus } from '@prisma/client';
-import { attachSessionCookie, getOrCreateDemoUser } from '@/lib/auth-session';
-import { runDbTransaction } from '@/lib/prisma';
+import { requireActiveDemoUser } from '@/lib/auth-session';
+import { runUserMutationTransaction } from '@/lib/prisma';
+import {
+  enforceRateLimitResponse,
+  guardStateMutatingRequest,
+} from '@/lib/security';
 import {
   cryptoRandomUnit,
-  readIdempotencyKey,
+  parseIdempotencyKey,
   withIdempotency,
 } from '@/lib/server-game-engine';
 import { serializeInventoryItem, serializeSkin } from '@/lib/serializers';
 
 export const dynamic = 'force-dynamic';
+
+const INSTANCE_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const SKIN_SLUG_RE = /^[a-z0-9-]{1,96}$/;
+const ALLOWED_BODY_KEYS = new Set(['instanceId', 'targetSkinSlug']);
 
 interface UpgradeRequestBody {
   instanceId?: unknown;
@@ -17,9 +25,33 @@ interface UpgradeRequestBody {
 }
 
 export async function POST(req: NextRequest) {
+  const guardError = guardStateMutatingRequest(req);
+  if (guardError) return guardError;
+
+  const idemParsed = parseIdempotencyKey(req);
+  if (!idemParsed.ok) return idemParsed.response;
+
   let payload: UpgradeRequestBody;
   try {
-    payload = (await req.json()) as UpgradeRequestBody;
+    const raw = (await req.json()) as unknown;
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+      return NextResponse.json(
+        { error: 'INVALID_PAYLOAD', message: 'Ожидается JSON-объект' },
+        { status: 400 }
+      );
+    }
+    for (const k of Object.keys(raw)) {
+      if (!ALLOWED_BODY_KEYS.has(k)) {
+        return NextResponse.json(
+          {
+            error: 'UNEXPECTED_BODY_FIELDS',
+            message: `Недопустимое поле в запросе апгрейда: ${k}`,
+          },
+          { status: 400 }
+        );
+      }
+    }
+    payload = raw as UpgradeRequestBody;
   } catch {
     return NextResponse.json(
       { error: 'INVALID_JSON', message: 'Некорректный формат JSON' },
@@ -35,27 +67,35 @@ export async function POST(req: NextRequest) {
       : '';
 
   if (
-    !instanceId ||
-    !targetSkinSlug ||
-    instanceId.length > 64 ||
-    targetSkinSlug.length > 96
+    !INSTANCE_ID_RE.test(instanceId) ||
+    !SKIN_SLUG_RE.test(targetSkinSlug)
   ) {
     return NextResponse.json(
       {
         error: 'INVALID_PAYLOAD',
-        message: 'Необходимо указать instanceId и targetSkinSlug',
+        message: 'Необходимо указать корректные instanceId и targetSkinSlug',
       },
       { status: 400 }
     );
   }
 
-  const { user, cookieToSet } = await getOrCreateDemoUser(req);
-  const idempotencyKey = readIdempotencyKey(req);
+  const auth = await requireActiveDemoUser(req);
+  if (!auth.ok) return auth.response;
 
-  const txResult = await runDbTransaction(async (tx) =>
+  const { user } = auth;
+
+  const rl = enforceRateLimitResponse({
+    scope: 'upgrade',
+    subject: user.id,
+    limit: 60,
+    windowMs: 60_000,
+  });
+  if (rl) return rl;
+
+  const txResult = await runUserMutationTransaction(user.id, async (tx) =>
     withIdempotency(tx, {
       userId: user.id,
-      key: idempotencyKey,
+      key: idemParsed.key,
       action: `UPGRADE:${instanceId}:${targetSkinSlug}`,
       execute: async () => {
         const sourceItem = await tx.inventoryItem.findFirst({
@@ -128,8 +168,9 @@ export async function POST(req: NextRequest) {
         const chancePercent = Number(
           Math.min(80, Math.max(5, rawChance)).toFixed(1)
         );
-        const roll = Number((cryptoRandomUnit() * 100).toFixed(4));
-        const succeeded = roll <= chancePercent;
+        const rawRoll = cryptoRandomUnit() * 100;
+        const succeeded = rawRoll < chancePercent;
+        const roll = Number(rawRoll.toFixed(4));
 
         await tx.upgradeLog.create({
           data: {
@@ -190,9 +231,8 @@ export async function POST(req: NextRequest) {
     })
   );
 
-  const res = NextResponse.json(
+  return NextResponse.json(
     { ...txResult.body, replayed: txResult.replayed },
     { status: txResult.statusCode }
   );
-  return attachSessionCookie(res, cookieToSet);
 }

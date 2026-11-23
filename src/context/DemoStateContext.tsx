@@ -60,10 +60,14 @@ interface DemoStateContextValue {
 const LEGACY_STORAGE_KEY = 'dropzone_demo_state_v1';
 
 function createIdempotencyKey(prefix: string): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return `${prefix}-${crypto.randomUUID()}`;
+  const safePrefix = prefix.replace(/[^a-zA-Z0-9._:-]/g, '_').slice(0, 48);
+  if (
+    typeof crypto !== 'undefined' &&
+    typeof crypto.randomUUID === 'function'
+  ) {
+    return `${safePrefix}-${crypto.randomUUID()}`;
   }
-  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  return `${safePrefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 const DemoStateContext = createContext<DemoStateContextValue | undefined>(
@@ -82,6 +86,7 @@ export function DemoStateProvider({ children }: { children: React.ReactNode }) {
   const [liveDrops, setLiveDrops] =
     useState<LiveDropItem[]>(INITIAL_LIVE_DROPS);
 
+  const sessionInitPromiseRef = useRef<Promise<void> | null>(null);
   const sellingIdsRef = useRef<Set<string>>(new Set());
   const sellAllLockRef = useRef(false);
   const refillLockRef = useRef(false);
@@ -90,39 +95,52 @@ export function DemoStateProvider({ children }: { children: React.ReactNode }) {
   const finalizedUpgradeIdsRef = useRef<Set<string>>(new Set());
 
   const refreshSession = useCallback(async () => {
-    try {
-      const res = await fetch('/api/session', {
-        method: 'GET',
-        credentials: 'include',
-        cache: 'no-store',
-      });
-      if (!res.ok) return;
+    const task = (async () => {
+      try {
+        const res = await fetch('/api/session', {
+          method: 'GET',
+          credentials: 'include',
+          cache: 'no-store',
+        });
+        if (!res.ok) return;
 
-      const data = (await res.json()) as {
-        user: {
-          username: string;
-          demoBalance: number;
-          casesOpened: number;
-          upgradesTried: number;
+        const data = (await res.json()) as {
+          user: {
+            username: string;
+            demoBalance: number;
+            casesOpened: number;
+            upgradesTried: number;
+          };
+          inventory: InventoryEntry[];
+          liveDrops: LiveDropItem[];
         };
-        inventory: InventoryEntry[];
-        liveDrops: LiveDropItem[];
-      };
 
-      setUsername(data.user.username);
-      setDemoBalance(data.user.demoBalance);
-      setCasesOpened(data.user.casesOpened);
-      setUpgradesTried(data.user.upgradesTried);
-      setInventory(data.inventory);
-      if (Array.isArray(data.liveDrops) && data.liveDrops.length > 0) {
-        setLiveDrops(data.liveDrops);
+        setUsername(data.user.username);
+        setDemoBalance(data.user.demoBalance);
+        setCasesOpened(data.user.casesOpened);
+        setUpgradesTried(data.user.upgradesTried);
+        setInventory(data.inventory);
+        if (Array.isArray(data.liveDrops) && data.liveDrops.length > 0) {
+          setLiveDrops(data.liveDrops);
+        }
+      } catch (err) {
+        console.error('[DemoState] Failed to load server session:', err);
+      } finally {
+        setIsLoaded(true);
       }
-    } catch (err) {
-      console.error('[DemoState] Failed to load server session:', err);
-    } finally {
-      setIsLoaded(true);
-    }
+    })();
+
+    sessionInitPromiseRef.current = task;
+    await task;
   }, []);
+
+  const ensureSessionReady = useCallback(async () => {
+    if (sessionInitPromiseRef.current) {
+      await sessionInitPromiseRef.current;
+    } else {
+      await refreshSession();
+    }
+  }, [refreshSession]);
 
   useEffect(() => {
     try {
@@ -159,6 +177,7 @@ export function DemoStateProvider({ children }: { children: React.ReactNode }) {
       if (refillLockRef.current) return false;
       refillLockRef.current = true;
       try {
+        await ensureSessionReady();
         const res = await fetch('/api/demo/refill', {
           method: 'POST',
           credentials: 'include',
@@ -169,6 +188,10 @@ export function DemoStateProvider({ children }: { children: React.ReactNode }) {
           body: JSON.stringify({ amount }),
         });
 
+        if (res.status === 401) {
+          await refreshSession();
+          return false;
+        }
         if (!res.ok) return false;
         const data = (await res.json()) as { demoBalance: number };
         setDemoBalance(data.demoBalance);
@@ -180,13 +203,14 @@ export function DemoStateProvider({ children }: { children: React.ReactNode }) {
         refillLockRef.current = false;
       }
     },
-    []
+    [ensureSessionReady, refreshSession]
   );
 
   const resetDemoProgress = useCallback(async () => {
     if (resetLockRef.current) return;
     resetLockRef.current = true;
     try {
+      await ensureSessionReady();
       const res = await fetch('/api/demo/reset', {
         method: 'POST',
         credentials: 'include',
@@ -194,6 +218,10 @@ export function DemoStateProvider({ children }: { children: React.ReactNode }) {
           'Idempotency-Key': createIdempotencyKey('reset'),
         },
       });
+      if (res.status === 401) {
+        await refreshSession();
+        return;
+      }
       if (!res.ok) return;
       const data = (await res.json()) as {
         demoBalance: number;
@@ -209,10 +237,11 @@ export function DemoStateProvider({ children }: { children: React.ReactNode }) {
     } finally {
       resetLockRef.current = false;
     }
-  }, []);
+  }, [ensureSessionReady, refreshSession]);
 
   const openCaseOnServer = useCallback(
     async (caseSlug: string): Promise<ServerCaseOpenPayload> => {
+      await ensureSessionReady();
       const res = await fetch(
         `/api/cases/${encodeURIComponent(caseSlug)}/open`,
         {
@@ -229,6 +258,13 @@ export function DemoStateProvider({ children }: { children: React.ReactNode }) {
         message?: string;
       };
 
+      if (res.status === 401) {
+        await refreshSession();
+        throw new Error(
+          data.message || 'Сессия обновлена, повторите попытку открытия кейса'
+        );
+      }
+
       if (!res.ok) {
         if (typeof data.demoBalance === 'number') {
           setDemoBalance(data.demoBalance);
@@ -240,7 +276,7 @@ export function DemoStateProvider({ children }: { children: React.ReactNode }) {
       setDemoBalance(data.demoBalance);
       return data;
     },
-    []
+    [ensureSessionReady, refreshSession]
   );
 
   const finalizeCaseDropInUi = useCallback((payload: ServerCaseOpenPayload) => {
@@ -267,6 +303,7 @@ export function DemoStateProvider({ children }: { children: React.ReactNode }) {
       sellingIdsRef.current.add(instanceId);
 
       try {
+        await ensureSessionReady();
         const res = await fetch('/api/inventory/sell', {
           method: 'POST',
           credentials: 'include',
@@ -277,13 +314,16 @@ export function DemoStateProvider({ children }: { children: React.ReactNode }) {
           body: JSON.stringify({ instanceId }),
         });
 
+        if (res.status === 401) {
+          await refreshSession();
+          return false;
+        }
         if (!res.ok) return false;
         const data = (await res.json()) as {
           demoBalance: number;
           soldIds: string[];
         };
 
-        // Pure state updates outside each other — zero double credit under React StrictMode
         setInventory((prev) =>
           prev.filter((item) => !data.soldIds.includes(item.instanceId))
         );
@@ -296,7 +336,7 @@ export function DemoStateProvider({ children }: { children: React.ReactNode }) {
         sellingIdsRef.current.delete(instanceId);
       }
     },
-    []
+    [ensureSessionReady, refreshSession]
   );
 
   const sellAllInventory = useCallback(async (): Promise<boolean> => {
@@ -304,6 +344,7 @@ export function DemoStateProvider({ children }: { children: React.ReactNode }) {
     sellAllLockRef.current = true;
 
     try {
+      await ensureSessionReady();
       const res = await fetch('/api/inventory/sell', {
         method: 'POST',
         credentials: 'include',
@@ -314,6 +355,10 @@ export function DemoStateProvider({ children }: { children: React.ReactNode }) {
         body: JSON.stringify({ sellAll: true }),
       });
 
+      if (res.status === 401) {
+        await refreshSession();
+        return false;
+      }
       if (!res.ok) return false;
       const data = (await res.json()) as {
         demoBalance: number;
@@ -332,13 +377,14 @@ export function DemoStateProvider({ children }: { children: React.ReactNode }) {
     } finally {
       sellAllLockRef.current = false;
     }
-  }, []);
+  }, [ensureSessionReady, refreshSession]);
 
   const runUpgradeOnServer = useCallback(
     async (
       instanceId: string,
       targetSkinSlug: string
     ): Promise<ServerUpgradePayload> => {
+      await ensureSessionReady();
       const res = await fetch('/api/upgrade', {
         method: 'POST',
         credentials: 'include',
@@ -353,13 +399,20 @@ export function DemoStateProvider({ children }: { children: React.ReactNode }) {
         message?: string;
       };
 
+      if (res.status === 401) {
+        await refreshSession();
+        throw new Error(
+          data.message || 'Сессия обновлена, повторите попытку апгрейда'
+        );
+      }
+
       if (!res.ok) {
         throw new Error(data.message || 'Ошибка проведения апгрейда');
       }
 
       return data;
     },
-    []
+    [ensureSessionReady, refreshSession]
   );
 
   const finalizeUpgradeInUi = useCallback((payload: ServerUpgradePayload) => {

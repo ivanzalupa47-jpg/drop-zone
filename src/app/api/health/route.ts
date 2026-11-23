@@ -1,10 +1,21 @@
-import { NextResponse } from 'next/server';
-import { APP_CONFIG } from '@/lib/config';
+import { NextRequest, NextResponse } from 'next/server';
+import { APP_CONFIG, assertDemoModeActive } from '@/lib/config';
 import { getPrismaClient } from '@/lib/prisma';
+import { enforceRateLimitResponse, getClientIp } from '@/lib/security';
 
 export const dynamic = 'force-dynamic';
 
-export async function GET() {
+export async function GET(req: NextRequest) {
+  assertDemoModeActive();
+
+  const rl = enforceRateLimitResponse({
+    scope: 'health',
+    subject: getClientIp(req),
+    limit: 120,
+    windowMs: 60_000,
+  });
+  if (rl) return rl;
+
   let databaseConnected = false;
   let casesCount = 0;
 
@@ -16,7 +27,7 @@ export async function GET() {
   } catch (err) {
     console.error(
       '[health] PostgreSQL check failed:',
-      err instanceof Error ? err.message : err
+      err instanceof Error ? err.message : 'unknown error'
     );
   }
 

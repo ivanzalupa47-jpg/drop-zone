@@ -1,10 +1,19 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { InventoryStatus } from '@prisma/client';
-import { attachSessionCookie, getOrCreateDemoUser } from '@/lib/auth-session';
-import { runDbTransaction } from '@/lib/prisma';
-import { readIdempotencyKey, withIdempotency } from '@/lib/server-game-engine';
+import { requireActiveDemoUser } from '@/lib/auth-session';
+import { runUserMutationTransaction } from '@/lib/prisma';
+import {
+  enforceRateLimitResponse,
+  guardStateMutatingRequest,
+} from '@/lib/security';
+import {
+  parseIdempotencyKey,
+  withIdempotency,
+} from '@/lib/server-game-engine';
 
 export const dynamic = 'force-dynamic';
+
+const INSTANCE_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const ALLOWED_BODY_KEYS = new Set(['instanceId', 'sellAll']);
 
 interface SellRequestBody {
   instanceId?: unknown;
@@ -12,9 +21,33 @@ interface SellRequestBody {
 }
 
 export async function POST(req: NextRequest) {
+  const guardError = guardStateMutatingRequest(req);
+  if (guardError) return guardError;
+
+  const idemParsed = parseIdempotencyKey(req);
+  if (!idemParsed.ok) return idemParsed.response;
+
   let payload: SellRequestBody;
   try {
-    payload = (await req.json()) as SellRequestBody;
+    const raw = (await req.json()) as unknown;
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+      return NextResponse.json(
+        { error: 'INVALID_PAYLOAD', message: 'Ожидается JSON-объект' },
+        { status: 400 }
+      );
+    }
+    for (const k of Object.keys(raw)) {
+      if (!ALLOWED_BODY_KEYS.has(k)) {
+        return NextResponse.json(
+          {
+            error: 'UNEXPECTED_BODY_FIELDS',
+            message: `Недопустимое поле в запросе продажи: ${k}`,
+          },
+          { status: 400 }
+        );
+      }
+    }
+    payload = raw as SellRequestBody;
   } catch {
     return NextResponse.json(
       { error: 'INVALID_JSON', message: 'Некорректный формат JSON' },
@@ -22,39 +55,83 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const sellAll = payload.sellAll === true;
-  const instanceId =
-    typeof payload.instanceId === 'string' ? payload.instanceId.trim() : '';
-
-  if (!sellAll && (!instanceId || instanceId.length > 64)) {
+  if (
+    payload.sellAll !== undefined &&
+    typeof payload.sellAll !== 'boolean'
+  ) {
     return NextResponse.json(
       {
         error: 'INVALID_PAYLOAD',
-        message: 'Укажите instanceId предмета или флаг sellAll: true',
+        message: 'Поле sellAll должно быть логическим значением',
       },
       { status: 400 }
     );
   }
 
-  const { user, cookieToSet } = await getOrCreateDemoUser(req);
-  const idempotencyKey = readIdempotencyKey(req);
+  const sellAll = payload.sellAll === true;
+  const hasInstanceId =
+    payload.instanceId !== undefined && payload.instanceId !== null;
+  const instanceId =
+    typeof payload.instanceId === 'string' ? payload.instanceId.trim() : '';
 
-  const txResult = await runDbTransaction(async (tx) =>
+  if (sellAll && hasInstanceId) {
+    return NextResponse.json(
+      {
+        error: 'AMBIGUOUS_SELL_PAYLOAD',
+        message: 'Нельзя одновременно передавать sellAll: true и instanceId',
+      },
+      { status: 400 }
+    );
+  }
+
+  if (!sellAll && !INSTANCE_ID_RE.test(instanceId)) {
+    return NextResponse.json(
+      {
+        error: 'INVALID_PAYLOAD',
+        message:
+          'Укажите корректный instanceId предмета или флаг sellAll: true',
+      },
+      { status: 400 }
+    );
+  }
+
+  const auth = await requireActiveDemoUser(req);
+  if (!auth.ok) return auth.response;
+
+  const { user } = auth;
+
+  const rl = enforceRateLimitResponse({
+    scope: 'inventory-sell',
+    subject: user.id,
+    limit: 60,
+    windowMs: 60_000,
+  });
+  if (rl) return rl;
+
+  const txResult = await runUserMutationTransaction(user.id, async (tx) =>
     withIdempotency(tx, {
       userId: user.id,
-      key: idempotencyKey,
+      key: idemParsed.key,
       action: sellAll ? 'SELL_ALL' : `SELL_ITEM:${instanceId}`,
       execute: async () => {
         if (sellAll) {
-          const activeItems = await tx.inventoryItem.findMany({
-            where: {
-              userId: user.id,
-              status: InventoryStatus.IN_INVENTORY,
-            },
-            include: { skin: { select: { demoValue: true } } },
-          });
+          // Atomic UPDATE ... RETURNING guarantees we only credit exact rows transitioned in this transaction
+          const soldRows = await tx.$queryRaw<
+            Array<{ id: string; demoValue: number }>
+          >`
+            WITH sold AS (
+              UPDATE "InventoryItem"
+              SET "status" = 'SOLD_DEMO'::"InventoryStatus"
+              WHERE "userId" = ${user.id}
+                AND "status" = 'IN_INVENTORY'::"InventoryStatus"
+              RETURNING "id", "skinId"
+            )
+            SELECT sold."id", s."demoValue"
+            FROM sold
+            INNER JOIN "Skin" s ON s."id" = sold."skinId"
+          `;
 
-          if (activeItems.length === 0) {
+          if (soldRows.length === 0) {
             const currentUser = await tx.user.findUniqueOrThrow({
               where: { id: user.id },
               select: { demoBalance: true },
@@ -70,32 +147,11 @@ export async function POST(req: NextRequest) {
             };
           }
 
-          const ids = activeItems.map((i) => i.id);
-          const marked = await tx.inventoryItem.updateMany({
-            where: {
-              id: { in: ids },
-              userId: user.id,
-              status: InventoryStatus.IN_INVENTORY,
-            },
-            data: {
-              status: InventoryStatus.SOLD_DEMO,
-            },
-          });
-
-          if (marked.count === 0) {
-            return {
-              statusCode: 409,
-              body: {
-                error: 'ALREADY_SOLD',
-                message: 'Предметы уже были проданы',
-              },
-            };
-          }
-
-          const totalCredit = activeItems.reduce(
-            (sum, item) => sum + item.skin.demoValue,
+          const totalCredit = soldRows.reduce(
+            (sum, row) => sum + Number(row.demoValue),
             0
           );
+          const ids = soldRows.map((row) => row.id);
 
           const updatedUser = await tx.user.update({
             where: { id: user.id },
@@ -108,7 +164,7 @@ export async function POST(req: NextRequest) {
           return {
             statusCode: 200,
             body: {
-              soldCount: marked.count,
+              soldCount: soldRows.length,
               creditedAmount: totalCredit,
               soldIds: ids,
               demoBalance: updatedUser.demoBalance,
@@ -116,16 +172,23 @@ export async function POST(req: NextRequest) {
           };
         }
 
-        const item = await tx.inventoryItem.findFirst({
-          where: {
-            id: instanceId,
-            userId: user.id,
-            status: InventoryStatus.IN_INVENTORY,
-          },
-          include: { skin: { select: { demoValue: true } } },
-        });
+        const soldSingle = await tx.$queryRaw<
+          Array<{ id: string; demoValue: number }>
+        >`
+          WITH sold AS (
+            UPDATE "InventoryItem"
+            SET "status" = 'SOLD_DEMO'::"InventoryStatus"
+            WHERE "id" = ${instanceId}
+              AND "userId" = ${user.id}
+              AND "status" = 'IN_INVENTORY'::"InventoryStatus"
+            RETURNING "id", "skinId"
+          )
+          SELECT sold."id", s."demoValue"
+          FROM sold
+          INNER JOIN "Skin" s ON s."id" = sold."skinId"
+        `;
 
-        if (!item) {
+        if (soldSingle.length === 0) {
           return {
             statusCode: 409,
             body: {
@@ -135,31 +198,11 @@ export async function POST(req: NextRequest) {
           };
         }
 
-        const marked = await tx.inventoryItem.updateMany({
-          where: {
-            id: item.id,
-            userId: user.id,
-            status: InventoryStatus.IN_INVENTORY,
-          },
-          data: {
-            status: InventoryStatus.SOLD_DEMO,
-          },
-        });
-
-        if (marked.count === 0) {
-          return {
-            statusCode: 409,
-            body: {
-              error: 'ITEM_ALREADY_SOLD',
-              message: 'Предмет уже обработан другим запросом',
-            },
-          };
-        }
-
+        const credit = Number(soldSingle[0].demoValue);
         const updatedUser = await tx.user.update({
           where: { id: user.id },
           data: {
-            demoBalance: { increment: item.skin.demoValue },
+            demoBalance: { increment: credit },
           },
           select: { demoBalance: true },
         });
@@ -168,8 +211,8 @@ export async function POST(req: NextRequest) {
           statusCode: 200,
           body: {
             soldCount: 1,
-            creditedAmount: item.skin.demoValue,
-            soldIds: [item.id],
+            creditedAmount: credit,
+            soldIds: [soldSingle[0].id],
             demoBalance: updatedUser.demoBalance,
           },
         };
@@ -177,9 +220,8 @@ export async function POST(req: NextRequest) {
     })
   );
 
-  const res = NextResponse.json(
+  return NextResponse.json(
     { ...txResult.body, replayed: txResult.replayed },
     { status: txResult.statusCode }
   );
-  return attachSessionCookie(res, cookieToSet);
 }

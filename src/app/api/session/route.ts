@@ -1,14 +1,40 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { InventoryStatus } from '@prisma/client';
-import { APP_CONFIG } from '@/lib/config';
-import { attachSessionCookie, getOrCreateDemoUser } from '@/lib/auth-session';
+import { APP_CONFIG, assertDemoModeActive } from '@/lib/config';
+import {
+  attachSessionCookie,
+  clearSessionCookie,
+  getOrCreateDemoUser,
+  isHttpsRequest,
+  revokeDemoSession,
+} from '@/lib/auth-session';
 import { getPrismaClient } from '@/lib/prisma';
+import {
+  enforceRateLimitResponse,
+  getClientIp,
+  guardStateMutatingRequest,
+} from '@/lib/security';
 import { serializeInventoryItem, serializeLiveDrop } from '@/lib/serializers';
 
 export const dynamic = 'force-dynamic';
 
 export async function GET(req: NextRequest) {
-  const { user, cookieToSet } = await getOrCreateDemoUser(req);
+  assertDemoModeActive();
+
+  const rl = enforceRateLimitResponse({
+    scope: 'session-read',
+    subject: getClientIp(req),
+    limit: 120,
+    windowMs: 60_000,
+  });
+  if (rl) return rl;
+
+  const sessionRes = await getOrCreateDemoUser(req);
+  if (!sessionRes.ok) {
+    return sessionRes.response;
+  }
+
+  const { user, cookieToSet } = sessionRes.auth;
   const prisma = getPrismaClient();
 
   const inventoryRows = await prisma.inventoryItem.findMany({
@@ -44,4 +70,27 @@ export async function GET(req: NextRequest) {
   });
 
   return attachSessionCookie(response, cookieToSet);
+}
+
+export async function DELETE(req: NextRequest) {
+  const guardError = guardStateMutatingRequest(req);
+  if (guardError) return guardError;
+
+  const rl = enforceRateLimitResponse({
+    scope: 'session-revoke',
+    subject: getClientIp(req),
+    limit: 20,
+    windowMs: 60_000,
+  });
+  if (rl) return rl;
+
+  const revoked = await revokeDemoSession(req);
+  const res = NextResponse.json({
+    revoked,
+    message: revoked
+      ? 'Демо-сессия успешно отозвана'
+      : 'Активная демо-сессия не найдена',
+  });
+
+  return clearSessionCookie(res, isHttpsRequest(req));
 }

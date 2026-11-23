@@ -9,7 +9,7 @@ export default defineConfig({
   },
   datasource: {
     url:
-      process.env.DATABASE_URL ??
-      'postgresql://postgres:postgres@localhost:5432/dropzone?schema=public',
+      process.env.DATABASE_URL ||
+      'postgresql://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable',
   },
 });

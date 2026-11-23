@@ -1,8 +1,10 @@
 import crypto from 'node:crypto';
-import { NextRequest } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import { Prisma, Skin } from '@prisma/client';
 import { serializeSkin } from '@/lib/serializers';
 import { SkinItem } from '@/types';
+
+const IDEMPOTENCY_KEY_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
 
 /**
  * Cryptographically uniform float in [0, 1) using 48 bits of OS CSPRNG entropy.
@@ -22,21 +24,31 @@ export function cryptoRandomUnit(): number {
 export function pickWeightedDbSkin(
   entries: Array<{ dropChance: number; skin: Skin }>
 ): Skin {
-  if (entries.length === 0) {
-    throw new Error('Case has no items configured');
+  const positiveEntries = entries.filter(
+    (entry) => Number.isFinite(entry.dropChance) && entry.dropChance > 0
+  );
+  if (positiveEntries.length === 0) {
+    throw new Error('Case has no valid items with positive dropChance');
   }
 
-  const totalWeight = entries.reduce((sum, item) => sum + item.dropChance, 0);
+  const totalWeight = positiveEntries.reduce(
+    (sum, item) => sum + item.dropChance,
+    0
+  );
+  if (!Number.isFinite(totalWeight) || totalWeight <= 0) {
+    throw new Error('Invalid total case drop weight');
+  }
+
   let cursor = cryptoRandomUnit() * totalWeight;
 
-  for (const item of entries) {
+  for (const item of positiveEntries) {
     cursor -= item.dropChance;
-    if (cursor <= 0) {
+    if (cursor < 0) {
       return item.skin;
     }
   }
 
-  return entries[entries.length - 1].skin;
+  return positiveEntries[positiveEntries.length - 1].skin;
 }
 
 export interface ServerCaseSpinResult {
@@ -84,15 +96,38 @@ export function generateServerCaseSpin(
   };
 }
 
-export function readIdempotencyKey(req: NextRequest): string | null {
-  const raw = req.headers.get('idempotency-key')?.trim();
-  if (!raw) return null;
-  if (raw.length > 128) {
-    return raw.slice(0, 128);
+export type ParsedIdempotencyKey =
+  | { ok: true; key: string | null }
+  | { ok: false; response: NextResponse };
+
+export function parseIdempotencyKey(req: NextRequest): ParsedIdempotencyKey {
+  const rawHeader = req.headers.get('idempotency-key');
+  if (rawHeader === null) {
+    return { ok: true, key: null };
   }
-  return raw;
+
+  const trimmed = rawHeader.trim();
+  if (!IDEMPOTENCY_KEY_RE.test(trimmed)) {
+    return {
+      ok: false,
+      response: NextResponse.json(
+        {
+          error: 'INVALID_IDEMPOTENCY_KEY',
+          message:
+            'Некорректный заголовок Idempotency-Key (допустимо 1–128 символов: латиница, цифры, ., _, :, -)',
+        },
+        { status: 400 }
+      ),
+    };
+  }
+
+  return { ok: true, key: trimmed };
 }
 
+/**
+ * Executes a state-changing operation with PostgreSQL advisory-locked idempotency
+ * and strict cross-action conflict detection (`409 IDEMPOTENCY_KEY_CONFLICT`).
+ */
 export async function withIdempotency(
   tx: Prisma.TransactionClient,
   params: {
@@ -112,6 +147,9 @@ export async function withIdempotency(
   const { userId, key, action, execute } = params;
 
   if (key) {
+    const idemLockKey = `dz:idem:${userId}:${key}`;
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${idemLockKey}))`;
+
     const existing = await tx.idempotencyRecord.findUnique({
       where: {
         userId_key: {
@@ -122,6 +160,18 @@ export async function withIdempotency(
     });
 
     if (existing) {
+      if (existing.action !== action) {
+        return {
+          statusCode: 409,
+          body: {
+            error: 'IDEMPOTENCY_KEY_CONFLICT',
+            message:
+              'Этот Idempotency-Key уже был использован для другой операции или параметров',
+          },
+          replayed: false,
+        };
+      }
+
       return {
         statusCode: existing.statusCode,
         body: JSON.parse(existing.responseJson) as Record<string, unknown>,

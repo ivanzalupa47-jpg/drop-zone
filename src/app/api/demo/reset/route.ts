@@ -1,27 +1,69 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { InventoryStatus } from '@prisma/client';
 import { APP_CONFIG } from '@/lib/config';
-import { attachSessionCookie, getOrCreateDemoUser } from '@/lib/auth-session';
-import { runDbTransaction } from '@/lib/prisma';
-import { readIdempotencyKey, withIdempotency } from '@/lib/server-game-engine';
+import { requireActiveDemoUser } from '@/lib/auth-session';
+import { runUserMutationTransaction } from '@/lib/prisma';
+import {
+  enforceRateLimitResponse,
+  guardStateMutatingRequest,
+} from '@/lib/security';
+import {
+  parseIdempotencyKey,
+  withIdempotency,
+} from '@/lib/server-game-engine';
 
 export const dynamic = 'force-dynamic';
 
 export async function POST(req: NextRequest) {
-  if (!APP_CONFIG.demoMode) {
-    return NextResponse.json(
-      { error: 'DEMO_MODE_DISABLED', message: 'Демо-режим отключён' },
-      { status: 403 }
-    );
+  const guardError = guardStateMutatingRequest(req);
+  if (guardError) return guardError;
+
+  const idemParsed = parseIdempotencyKey(req);
+  if (!idemParsed.ok) return idemParsed.response;
+
+  const rawText = await req.text();
+  if (rawText.trim().length > 0) {
+    try {
+      const parsed = JSON.parse(rawText) as unknown;
+      if (
+        typeof parsed !== 'object' ||
+        parsed === null ||
+        Array.isArray(parsed) ||
+        Object.keys(parsed).length > 0
+      ) {
+        return NextResponse.json(
+          {
+            error: 'UNEXPECTED_BODY_FIELDS',
+            message: 'Запрос сброса демо-прогресса не принимает параметров',
+          },
+          { status: 400 }
+        );
+      }
+    } catch {
+      return NextResponse.json(
+        { error: 'INVALID_JSON', message: 'Некорректный формат JSON' },
+        { status: 400 }
+      );
+    }
   }
 
-  const { user, cookieToSet } = await getOrCreateDemoUser(req);
-  const idempotencyKey = readIdempotencyKey(req);
+  const auth = await requireActiveDemoUser(req);
+  if (!auth.ok) return auth.response;
 
-  const txResult = await runDbTransaction(async (tx) =>
+  const { user } = auth;
+
+  const rl = enforceRateLimitResponse({
+    scope: 'demo-reset',
+    subject: user.id,
+    limit: 10,
+    windowMs: 60_000,
+  });
+  if (rl) return rl;
+
+  const txResult = await runUserMutationTransaction(user.id, async (tx) =>
     withIdempotency(tx, {
       userId: user.id,
-      key: idempotencyKey,
+      key: idemParsed.key,
       action: 'DEMO_RESET',
       execute: async () => {
         await tx.inventoryItem.updateMany({
@@ -61,9 +103,8 @@ export async function POST(req: NextRequest) {
     })
   );
 
-  const res = NextResponse.json(
+  return NextResponse.json(
     { ...txResult.body, replayed: txResult.replayed },
     { status: txResult.statusCode }
   );
-  return attachSessionCookie(res, cookieToSet);
 }
