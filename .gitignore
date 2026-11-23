@@ -19,9 +19,10 @@ npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 
-# local env files
+# local & environment secret files
 .env
-.env*.local
+.env.*
+!.env.example
 
 # persistent local PostgreSQL data directory (sandbox)
 /.pgdata

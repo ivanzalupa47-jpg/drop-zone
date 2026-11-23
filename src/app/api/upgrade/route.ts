@@ -1,10 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { InventoryStatus } from '@prisma/client';
-import { requireActiveDemoUser } from '@/lib/auth-session';
+import {
+  loadVerifiedDemoSessionUser,
+  precheckMutatingSessionAndRateLimit,
+} from '@/lib/auth-session';
 import { runUserMutationTransaction } from '@/lib/prisma';
 import {
-  enforceRateLimitResponse,
+  MAX_JSON_BODY_BYTES,
   guardStateMutatingRequest,
+  readBoundedBodyText,
 } from '@/lib/security';
 import {
   cryptoRandomUnit,
@@ -18,6 +22,11 @@ export const dynamic = 'force-dynamic';
 const INSTANCE_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const SKIN_SLUG_RE = /^[a-z0-9-]{1,96}$/;
 const ALLOWED_BODY_KEYS = new Set(['instanceId', 'targetSkinSlug']);
+const RATE_LIMIT_CONFIG = {
+  scope: 'upgrade',
+  limit: 60,
+  windowMs: 60_000,
+} as const;
 
 interface UpgradeRequestBody {
   instanceId?: unknown;
@@ -28,12 +37,18 @@ export async function POST(req: NextRequest) {
   const guardError = guardStateMutatingRequest(req);
   if (guardError) return guardError;
 
+  const preAuth = precheckMutatingSessionAndRateLimit(req, RATE_LIMIT_CONFIG);
+  if (!preAuth.ok) return preAuth.response;
+
   const idemParsed = parseIdempotencyKey(req);
   if (!idemParsed.ok) return idemParsed.response;
 
+  const bodyRes = await readBoundedBodyText(req, MAX_JSON_BODY_BYTES);
+  if (!bodyRes.ok) return bodyRes.response;
+
   let payload: UpgradeRequestBody;
   try {
-    const raw = (await req.json()) as unknown;
+    const raw = JSON.parse(bodyRes.text) as unknown;
     if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
       return NextResponse.json(
         { error: 'INVALID_PAYLOAD', message: 'Ожидается JSON-объект' },
@@ -79,18 +94,14 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const auth = await requireActiveDemoUser(req);
+  const auth = await loadVerifiedDemoSessionUser(
+    req,
+    preAuth.tokenHash,
+    RATE_LIMIT_CONFIG
+  );
   if (!auth.ok) return auth.response;
 
   const { user } = auth;
-
-  const rl = enforceRateLimitResponse({
-    scope: 'upgrade',
-    subject: user.id,
-    limit: 60,
-    windowMs: 60_000,
-  });
-  if (rl) return rl;
 
   const txResult = await runUserMutationTransaction(user.id, async (tx) =>
     withIdempotency(tx, {

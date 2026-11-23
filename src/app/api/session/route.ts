@@ -5,11 +5,13 @@ import {
   attachSessionCookie,
   clearSessionCookie,
   getOrCreateDemoUser,
-  isHttpsRequest,
+  resolveCookieSecurity,
   revokeDemoSession,
 } from '@/lib/auth-session';
 import { getPrismaClient } from '@/lib/prisma';
 import {
+  MAX_JSON_BODY_BYTES,
+  checkContentLengthHeader,
   enforceRateLimitResponse,
   getClientIp,
   guardStateMutatingRequest,
@@ -76,6 +78,9 @@ export async function DELETE(req: NextRequest) {
   const guardError = guardStateMutatingRequest(req);
   if (guardError) return guardError;
 
+  const lenError = checkContentLengthHeader(req, MAX_JSON_BODY_BYTES);
+  if (lenError) return lenError;
+
   const rl = enforceRateLimitResponse({
     scope: 'session-revoke',
     subject: getClientIp(req),
@@ -92,5 +97,5 @@ export async function DELETE(req: NextRequest) {
       : 'Активная демо-сессия не найдена',
   });
 
-  return clearSessionCookie(res, isHttpsRequest(req));
+  return clearSessionCookie(res, resolveCookieSecurity(req));
 }

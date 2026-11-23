@@ -1,11 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { InventoryStatus } from '@prisma/client';
 import { APP_CONFIG } from '@/lib/config';
-import { requireActiveDemoUser } from '@/lib/auth-session';
+import {
+  loadVerifiedDemoSessionUser,
+  precheckMutatingSessionAndRateLimit,
+} from '@/lib/auth-session';
 import { runUserMutationTransaction } from '@/lib/prisma';
 import {
-  enforceRateLimitResponse,
+  MAX_JSON_BODY_BYTES,
   guardStateMutatingRequest,
+  readBoundedBodyText,
 } from '@/lib/security';
 import {
   parseIdempotencyKey,
@@ -14,14 +18,26 @@ import {
 
 export const dynamic = 'force-dynamic';
 
+const RATE_LIMIT_CONFIG = {
+  scope: 'demo-reset',
+  limit: 10,
+  windowMs: 60_000,
+} as const;
+
 export async function POST(req: NextRequest) {
   const guardError = guardStateMutatingRequest(req);
   if (guardError) return guardError;
 
+  const preAuth = precheckMutatingSessionAndRateLimit(req, RATE_LIMIT_CONFIG);
+  if (!preAuth.ok) return preAuth.response;
+
   const idemParsed = parseIdempotencyKey(req);
   if (!idemParsed.ok) return idemParsed.response;
 
-  const rawText = await req.text();
+  const bodyRes = await readBoundedBodyText(req, MAX_JSON_BODY_BYTES);
+  if (!bodyRes.ok) return bodyRes.response;
+
+  const rawText = bodyRes.text;
   if (rawText.trim().length > 0) {
     try {
       const parsed = JSON.parse(rawText) as unknown;
@@ -47,18 +63,14 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  const auth = await requireActiveDemoUser(req);
+  const auth = await loadVerifiedDemoSessionUser(
+    req,
+    preAuth.tokenHash,
+    RATE_LIMIT_CONFIG
+  );
   if (!auth.ok) return auth.response;
 
   const { user } = auth;
-
-  const rl = enforceRateLimitResponse({
-    scope: 'demo-reset',
-    subject: user.id,
-    limit: 10,
-    windowMs: 60_000,
-  });
-  if (rl) return rl;
 
   const txResult = await runUserMutationTransaction(user.id, async (tx) =>
     withIdempotency(tx, {

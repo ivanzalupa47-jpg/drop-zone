@@ -5,18 +5,18 @@ DROP ZONE CS2 Website
 
 ## О платформе (`DEMO_MODE=true`)
 
-Современная веб-платформа открытия кейсов и апгрейда скинов **CS2**, построенная на **Next.js 14 App Router**, **TypeScript**, **Tailwind CSS**, **Framer Motion** и **Prisma + PostgreSQL**.
+Современная веб-платформа открытия кейсов и апгрейда скинов **CS2**, построенная на **Next.js 15 App Router**, **TypeScript**, **Tailwind CSS**, **Framer Motion** и **Prisma + PostgreSQL**.
 
 > **Важно:** платформа работает строго в режиме `DEMO_MODE=true`. Реальные денежные операции, платежи, депозиты, выводы и торговля предметами полностью отключены и заблокированы на уровне сервера — все механики используют исключительно виртуальные демо-кредиты **DZ**.
 
 ## Стек технологий
 
-- **Framework:** Next.js 14 (App Router)
+- **Framework:** Next.js 15 (App Router)
 - **Язык:** TypeScript (`strict: true`)
 - **Стилизация:** Tailwind CSS
 - **Анимации:** Framer Motion (живая лента дропов, рулетка кейсов, колесо апгрейда)
 - **ORM и БД:** Prisma 7 + PostgreSQL (`@prisma/adapter-pg`, поддержка внешнего PostgreSQL и локального персистентного PGlite-демона)
-- **Безопасность:** `HttpOnly` HMAC-SHA256 демо-сессии с отзывом и TTL, CSRF `Origin`-проверка, серверный rate limiting, PostgreSQL транзакционные блокировки и `Idempotency-Key`
+- **Безопасность:** `HttpOnly` HMAC-SHA256 демо-сессии с отзывом и TTL, доверенная цепочка прокси (`TRUST_PROXY` / `TRUSTED_PROXY_HOPS`), CSRF `Origin`-проверка (`APP_ORIGIN` / `ALLOWED_ORIGINS`), CSP `frame-ancestors`, лимит размера тела запросов (`413`), серверный rate limiting до чтения тела/БД, PostgreSQL транзакционные блокировки и `Idempotency-Key` с 24ч TTL
 - **Режим работы:** `DEMO_MODE=true` (принудительный, без возможности отключения)
 
 ## Архитектура проекта

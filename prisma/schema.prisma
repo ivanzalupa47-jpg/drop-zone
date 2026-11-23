@@ -37,7 +37,7 @@ model User {
   casesOpened        Int                 @default(0)
   upgradesTried      Int                 @default(0)
   createdAt          DateTime            @default(now())
-  updatedAt          DateTime            @updatedAt
+  updatedAt          DateTime            @default(now()) @updatedAt
   sessions           DemoSession[]
   inventoryItems     InventoryItem[]
   dropLogs           DropLog[]
@@ -66,11 +66,13 @@ model IdempotencyRecord {
   action       String
   statusCode   Int
   responseJson String
+  expiresAt    DateTime
   createdAt    DateTime @default(now())
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@unique([userId, key])
+  @@index([expiresAt])
 }
 
 model Case {
@@ -85,7 +87,7 @@ model Case {
   isFeatured  Boolean    @default(false)
   sortOrder   Int        @default(0)
   createdAt   DateTime   @default(now())
-  updatedAt   DateTime   @updatedAt
+  updatedAt   DateTime   @default(now()) @updatedAt
   items       CaseItem[]
   dropLogs    DropLog[]
 }

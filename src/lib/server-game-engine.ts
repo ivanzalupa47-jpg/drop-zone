@@ -5,6 +5,7 @@ import { serializeSkin } from '@/lib/serializers';
 import { SkinItem } from '@/types';
 
 const IDEMPOTENCY_KEY_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
+export const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 
 /**
  * Cryptographically uniform float in [0, 1) using 48 bits of OS CSPRNG entropy.
@@ -125,8 +126,12 @@ export function parseIdempotencyKey(req: NextRequest): ParsedIdempotencyKey {
 }
 
 /**
- * Executes a state-changing operation with PostgreSQL advisory-locked idempotency
- * and strict cross-action conflict detection (`409 IDEMPOTENCY_KEY_CONFLICT`).
+ * Executes a state-changing operation with PostgreSQL advisory-locked idempotency:
+ * - Enforces cross-action conflict detection (`409 IDEMPOTENCY_KEY_CONFLICT`) for active records.
+ * - Automatically evicts expired records (`expiresAt <= now`) so keys obey a bounded 24h TTL.
+ * - Persists ONLY successful `2xx` responses so transient `4xx` business errors
+ *   (e.g. `400 INSUFFICIENT_DEMO_BALANCE`) never permanently poison a retry key,
+ *   while guaranteeing 100% deterministic replay of succeeded operations.
  */
 export async function withIdempotency(
   tx: Prisma.TransactionClient,
@@ -134,6 +139,8 @@ export async function withIdempotency(
     userId: string;
     key: string | null;
     action: string;
+    ttlMs?: number;
+    now?: Date;
     execute: () => Promise<{
       statusCode: number;
       body: Record<string, unknown>;
@@ -144,7 +151,14 @@ export async function withIdempotency(
   body: Record<string, unknown>;
   replayed: boolean;
 }> {
-  const { userId, key, action, execute } = params;
+  const {
+    userId,
+    key,
+    action,
+    ttlMs = IDEMPOTENCY_TTL_MS,
+    now = new Date(),
+    execute,
+  } = params;
 
   if (key) {
     const idemLockKey = `dz:idem:${userId}:${key}`;
@@ -160,29 +174,36 @@ export async function withIdempotency(
     });
 
     if (existing) {
-      if (existing.action !== action) {
+      if (existing.expiresAt <= now) {
+        await tx.idempotencyRecord.delete({
+          where: { id: existing.id },
+        });
+      } else {
+        if (existing.action !== action) {
+          return {
+            statusCode: 409,
+            body: {
+              error: 'IDEMPOTENCY_KEY_CONFLICT',
+              message:
+                'Этот Idempotency-Key уже был использован для другой операции или параметров',
+            },
+            replayed: false,
+          };
+        }
+
         return {
-          statusCode: 409,
-          body: {
-            error: 'IDEMPOTENCY_KEY_CONFLICT',
-            message:
-              'Этот Idempotency-Key уже был использован для другой операции или параметров',
-          },
-          replayed: false,
+          statusCode: existing.statusCode,
+          body: JSON.parse(existing.responseJson) as Record<string, unknown>,
+          replayed: true,
         };
       }
-
-      return {
-        statusCode: existing.statusCode,
-        body: JSON.parse(existing.responseJson) as Record<string, unknown>,
-        replayed: true,
-      };
     }
   }
 
   const { statusCode, body } = await execute();
 
-  if (key) {
+  if (key && statusCode >= 200 && statusCode < 300) {
+    const expiresAt = new Date(now.getTime() + ttlMs);
     await tx.idempotencyRecord.create({
       data: {
         userId,
@@ -190,6 +211,7 @@ export async function withIdempotency(
         action,
         statusCode,
         responseJson: JSON.stringify(body),
+        expiresAt,
       },
     });
   }

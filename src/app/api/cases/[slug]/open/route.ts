@@ -1,10 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { InventoryStatus } from '@prisma/client';
-import { requireActiveDemoUser } from '@/lib/auth-session';
+import {
+  loadVerifiedDemoSessionUser,
+  precheckMutatingSessionAndRateLimit,
+} from '@/lib/auth-session';
 import { runUserMutationTransaction } from '@/lib/prisma';
 import {
-  enforceRateLimitResponse,
+  MAX_JSON_BODY_BYTES,
   guardStateMutatingRequest,
+  readBoundedBodyText,
 } from '@/lib/security';
 import {
   generateServerCaseSpin,
@@ -16,18 +20,27 @@ import { serializeInventoryItem, serializeLiveDrop } from '@/lib/serializers';
 export const dynamic = 'force-dynamic';
 
 const CASE_SLUG_RE = /^[a-z0-9-]{1,64}$/;
+const RATE_LIMIT_CONFIG = {
+  scope: 'case-open',
+  limit: 60,
+  windowMs: 60_000,
+} as const;
 
 interface RouteContext {
-  params: {
+  params: Promise<{
     slug: string;
-  };
+  }>;
 }
 
 export async function POST(req: NextRequest, { params }: RouteContext) {
   const guardError = guardStateMutatingRequest(req);
   if (guardError) return guardError;
 
-  const slug = params.slug?.trim() ?? '';
+  const preAuth = precheckMutatingSessionAndRateLimit(req, RATE_LIMIT_CONFIG);
+  if (!preAuth.ok) return preAuth.response;
+
+  const resolvedParams = await params;
+  const slug = resolvedParams.slug?.trim() ?? '';
   if (!CASE_SLUG_RE.test(slug)) {
     return NextResponse.json(
       {
@@ -41,7 +54,10 @@ export async function POST(req: NextRequest, { params }: RouteContext) {
   const idemParsed = parseIdempotencyKey(req);
   if (!idemParsed.ok) return idemParsed.response;
 
-  const rawBody = await req.text();
+  const bodyRes = await readBoundedBodyText(req, MAX_JSON_BODY_BYTES);
+  if (!bodyRes.ok) return bodyRes.response;
+
+  const rawBody = bodyRes.text;
   if (rawBody.trim().length > 0) {
     try {
       const parsed = JSON.parse(rawBody) as unknown;
@@ -68,18 +84,14 @@ export async function POST(req: NextRequest, { params }: RouteContext) {
     }
   }
 
-  const auth = await requireActiveDemoUser(req);
+  const auth = await loadVerifiedDemoSessionUser(
+    req,
+    preAuth.tokenHash,
+    RATE_LIMIT_CONFIG
+  );
   if (!auth.ok) return auth.response;
 
   const { user } = auth;
-
-  const rl = enforceRateLimitResponse({
-    scope: 'case-open',
-    subject: user.id,
-    limit: 60,
-    windowMs: 60_000,
-  });
-  if (rl) return rl;
 
   const txResult = await runUserMutationTransaction(user.id, async (tx) =>
     withIdempotency(tx, {

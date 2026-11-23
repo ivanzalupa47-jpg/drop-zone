@@ -4,15 +4,26 @@ import { User } from '@prisma/client';
 import { APP_CONFIG } from '@/lib/config';
 import { getPrismaClient, runDbTransaction } from '@/lib/prisma';
 import {
+  EnvLike,
+  checkContentLengthHeader,
   enforceRateLimitResponse,
   getClientIp,
+  getExpectedHost,
+  getExpectedProtocol,
+  MAX_JSON_BODY_BYTES,
   validateSessionSecret,
 } from '@/lib/security';
 
 export const DEMO_SESSION_COOKIE = 'dz_demo_session';
 export const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
+export const REVOKED_SESSION_RETENTION_MS = 24 * 60 * 60 * 1000; // 24 hours
 
 const HEX_64_RE = /^[0-9a-f]{64}$/;
+const SESSION_CLEANUP_INTERVAL_MS = 60_000;
+
+const globalSessionCleanup = globalThis as unknown as {
+  dzLastSessionCleanupAt?: number;
+};
 
 export function getSessionSecret(): string {
   return validateSessionSecret(process.env.SESSION_SECRET);
@@ -59,17 +70,108 @@ export function verifySignedCookieValue(
   return hashRawToken(rawToken);
 }
 
-export function isHttpsRequest(req: NextRequest): boolean {
-  const forwardedProto = req.headers.get('x-forwarded-proto');
-  if (forwardedProto) {
-    return forwardedProto.split(',')[0].trim().toLowerCase() === 'https';
+export interface CookieSecurityAttributes {
+  secure: boolean;
+  sameSite: 'lax' | 'none';
+  partitioned: boolean;
+}
+
+function isLoopbackHostname(hostWithOptionalPort: string): boolean {
+  const lower = hostWithOptionalPort.toLowerCase();
+  if (lower.startsWith('[::1]')) return true;
+  const hostOnly = lower.split(':')[0];
+  return hostOnly === 'localhost' || hostOnly === '127.0.0.1';
+}
+
+function isEmbeddedPreviewHost(hostWithOptionalPort: string): boolean {
+  const hostOnly = hostWithOptionalPort.toLowerCase().split(':')[0];
+  return hostOnly.endsWith('.e2b.app') || hostOnly.endsWith('.e2b.dev');
+}
+
+/**
+ * Determines secure cookie attributes without trusting unauthenticated `X-Forwarded-Proto`:
+ * - `X-Forwarded-Proto` / `X-Forwarded-Host` are consulted ONLY when `TRUST_PROXY=true`.
+ * - In `NODE_ENV=production`, `secure: true` is enforced unconditionally unless explicitly
+ *   running on loopback with `ALLOW_INSECURE_LOOPBACK_COOKIE=true`.
+ * - Embedded cross-site preview hosts (`*.e2b.app`) receive `Secure; SameSite=None; Partitioned`.
+ */
+export function resolveCookieSecurity(
+  req: NextRequest,
+  env: EnvLike = process.env
+): CookieSecurityAttributes {
+  const expectedHost = getExpectedHost(req, env);
+  const embeddedPreview =
+    isEmbeddedPreviewHost(expectedHost) ||
+    env.ALLOW_EMBEDDED_COOKIES?.trim().toLowerCase() === 'true';
+
+  if (embeddedPreview) {
+    return {
+      secure: true,
+      sameSite: 'none',
+      partitioned: true,
+    };
   }
-  return req.nextUrl.protocol === 'https:';
+
+  const isProd = env.NODE_ENV === 'production';
+  const allowInsecureLoopback =
+    env.ALLOW_INSECURE_LOOPBACK_COOKIE?.trim().toLowerCase() === 'true' &&
+    isLoopbackHostname(expectedHost);
+
+  const isHttps =
+    (isProd && !allowInsecureLoopback) ||
+    getExpectedProtocol(req, env) === 'https:';
+
+  return {
+    secure: isHttps,
+    sameSite: 'lax',
+    partitioned: false,
+  };
+}
+
+export function isHttpsRequest(
+  req: NextRequest,
+  env: EnvLike = process.env
+): boolean {
+  return resolveCookieSecurity(req, env).secure;
+}
+
+export async function pruneExpiredSessionsAndIdempotency(
+  now: Date = new Date(),
+  force: boolean = false
+): Promise<void> {
+  const lastRun = globalSessionCleanup.dzLastSessionCleanupAt ?? 0;
+  if (!force && now.getTime() - lastRun < SESSION_CLEANUP_INTERVAL_MS) {
+    return;
+  }
+  globalSessionCleanup.dzLastSessionCleanupAt = now.getTime();
+
+  const prisma = getPrismaClient();
+  const revokedCutoff = new Date(
+    now.getTime() - REVOKED_SESSION_RETENTION_MS
+  );
+
+  await prisma.demoSession.deleteMany({
+    where: {
+      OR: [
+        { expiresAt: { lte: now } },
+        { revokedAt: { lte: revokedCutoff } },
+      ],
+    },
+  });
+
+  await prisma.idempotencyRecord.deleteMany({
+    where: {
+      expiresAt: { lte: now },
+    },
+  });
 }
 
 export interface ResolvedDemoAuth {
   user: User;
-  cookieToSet: { value: string; isHttps: boolean } | null;
+  cookieToSet: {
+    value: string;
+    security: CookieSecurityAttributes;
+  } | null;
 }
 
 export type SessionResolutionResult =
@@ -99,6 +201,7 @@ export async function getOrCreateDemoUser(
         existingSession.revokedAt === null &&
         existingSession.expiresAt > now
       ) {
+        await pruneExpiredSessionsAndIdempotency(now).catch(() => {});
         return {
           ok: true,
           auth: {
@@ -123,10 +226,20 @@ export async function getOrCreateDemoUser(
 
   const { cookieValue, tokenHash } = createSignedCookieValue();
   const expiresAt = new Date(now.getTime() + SESSION_TTL_SECONDS * 1000);
+  const revokedCutoff = new Date(
+    now.getTime() - REVOKED_SESSION_RETENTION_MS
+  );
 
   const createdUser = await runDbTransaction(async (tx) => {
-    // Opportunistically clean up expired sessions
     await tx.demoSession.deleteMany({
+      where: {
+        OR: [
+          { expiresAt: { lte: now } },
+          { revokedAt: { lte: revokedCutoff } },
+        ],
+      },
+    });
+    await tx.idempotencyRecord.deleteMany({
       where: {
         expiresAt: { lte: now },
       },
@@ -164,20 +277,162 @@ export async function getOrCreateDemoUser(
       user: createdUser,
       cookieToSet: {
         value: cookieValue,
-        isHttps: isHttpsRequest(req),
+        security: resolveCookieSecurity(req),
       },
     },
   };
+}
+
+export type PrecheckMutatingAuthResult =
+  | { ok: true; tokenHash: string }
+  | { ok: false; response: NextResponse };
+
+/**
+ * Performs zero-DB, zero-body-stream pre-authentication and rate limiting on POST endpoints:
+ * 1. Rejects oversized `Content-Length` (> 4096 bytes) with `413` before reading body or hitting DB.
+ * 2. Verifies HMAC cookie signature in memory (rate-limiting missing/invalid cookie attempts by IP).
+ * 3. Enforces route rate limit keyed by verified `tokenHash` BEFORE reading body or querying PostgreSQL,
+ *    preventing DB floods from revoked/expired cookies.
+ */
+export function precheckMutatingSessionAndRateLimit(
+  req: NextRequest,
+  rateConfig: {
+    scope: string;
+    limit: number;
+    windowMs: number;
+    maxBodyBytes?: number;
+  }
+): PrecheckMutatingAuthResult {
+  getSessionSecret();
+
+  const contentLengthErr = checkContentLengthHeader(
+    req,
+    rateConfig.maxBodyBytes ?? MAX_JSON_BODY_BYTES
+  );
+  if (contentLengthErr) {
+    return { ok: false, response: contentLengthErr };
+  }
+
+  const rawCookie = req.cookies.get(DEMO_SESSION_COOKIE)?.value;
+  if (!rawCookie) {
+    const ipRl = enforceRateLimitResponse({
+      scope: `${rateConfig.scope}:unauth`,
+      subject: getClientIp(req),
+      limit: 60,
+      windowMs: 60_000,
+    });
+    if (ipRl) return { ok: false, response: ipRl };
+
+    return {
+      ok: false,
+      response: NextResponse.json(
+        {
+          error: 'SESSION_REQUIRED',
+          message: 'Активная демо-сессия отсутствует. Обновите страницу.',
+        },
+        { status: 401 }
+      ),
+    };
+  }
+
+  const tokenHash = verifySignedCookieValue(rawCookie);
+  if (!tokenHash) {
+    const ipRl = enforceRateLimitResponse({
+      scope: `${rateConfig.scope}:badsig`,
+      subject: getClientIp(req),
+      limit: 60,
+      windowMs: 60_000,
+    });
+    if (ipRl) return { ok: false, response: ipRl };
+
+    const res = NextResponse.json(
+      {
+        error: 'INVALID_SESSION_SIGNATURE',
+        message: 'Недействительная подпись сессии. Выполните повторный вход.',
+      },
+      { status: 401 }
+    );
+    return {
+      ok: false,
+      response: clearSessionCookie(res, resolveCookieSecurity(req)),
+    };
+  }
+
+  const tokenRl = enforceRateLimitResponse({
+    scope: `${rateConfig.scope}:token`,
+    subject: tokenHash,
+    limit: rateConfig.limit,
+    windowMs: rateConfig.windowMs,
+  });
+  if (tokenRl) {
+    return { ok: false, response: tokenRl };
+  }
+
+  return { ok: true, tokenHash };
 }
 
 export type ActiveUserResult =
   | { ok: true; user: User; tokenHash: string }
   | { ok: false; response: NextResponse };
 
+export async function loadVerifiedDemoSessionUser(
+  req: NextRequest,
+  tokenHash: string,
+  rateConfig?: {
+    scope: string;
+    limit: number;
+    windowMs: number;
+  }
+): Promise<ActiveUserResult> {
+  const prisma = getPrismaClient();
+  const now = new Date();
+  const existingSession = await prisma.demoSession.findUnique({
+    where: { tokenHash },
+    include: { user: true },
+  });
+
+  if (
+    !existingSession ||
+    existingSession.revokedAt !== null ||
+    existingSession.expiresAt <= now
+  ) {
+    const res = NextResponse.json(
+      {
+        error: 'SESSION_EXPIRED_OR_REVOKED',
+        message: 'Сессия истекла или была отозвана. Обновите страницу.',
+      },
+      { status: 401 }
+    );
+    return {
+      ok: false,
+      response: clearSessionCookie(res, resolveCookieSecurity(req)),
+    };
+  }
+
+  if (rateConfig) {
+    const userRl = enforceRateLimitResponse({
+      scope: `${rateConfig.scope}:user`,
+      subject: existingSession.user.id,
+      limit: rateConfig.limit,
+      windowMs: rateConfig.windowMs,
+    });
+    if (userRl) {
+      return { ok: false, response: userRl };
+    }
+  }
+
+  await pruneExpiredSessionsAndIdempotency(now).catch(() => {});
+
+  return {
+    ok: true,
+    user: existingSession.user,
+    tokenHash,
+  };
+}
+
 /**
  * Enforces an existing valid, non-expired, non-revoked `HttpOnly` session cookie
- * for all state-mutating endpoints (`POST` / `DELETE`).
- * Never silently creates a fresh 5000 DZ user when a tampered, expired, or revoked cookie is presented.
+ * for state-mutating endpoints.
  */
 export async function requireActiveDemoUser(
   req: NextRequest
@@ -207,36 +462,13 @@ export async function requireActiveDemoUser(
       },
       { status: 401 }
     );
-    return { ok: false, response: clearSessionCookie(res, isHttpsRequest(req)) };
+    return {
+      ok: false,
+      response: clearSessionCookie(res, resolveCookieSecurity(req)),
+    };
   }
 
-  const prisma = getPrismaClient();
-  const now = new Date();
-  const existingSession = await prisma.demoSession.findUnique({
-    where: { tokenHash },
-    include: { user: true },
-  });
-
-  if (
-    !existingSession ||
-    existingSession.revokedAt !== null ||
-    existingSession.expiresAt <= now
-  ) {
-    const res = NextResponse.json(
-      {
-        error: 'SESSION_EXPIRED_OR_REVOKED',
-        message: 'Сессия истекла или была отозвана. Обновите страницу.',
-      },
-      { status: 401 }
-    );
-    return { ok: false, response: clearSessionCookie(res, isHttpsRequest(req)) };
-  }
-
-  return {
-    ok: true,
-    user: existingSession.user,
-    tokenHash,
-  };
+  return loadVerifiedDemoSessionUser(req, tokenHash);
 }
 
 export async function revokeDemoSession(req: NextRequest): Promise<boolean> {
@@ -268,57 +500,44 @@ export function attachSessionCookie<T>(
 ): NextResponse<T> {
   if (!cookieToSet) return res;
 
-  if (cookieToSet.isHttps) {
-    res.cookies.set({
-      name: DEMO_SESSION_COOKIE,
-      value: cookieToSet.value,
-      httpOnly: true,
-      secure: true,
-      sameSite: 'none',
-      partitioned: true,
-      path: '/',
-      maxAge: SESSION_TTL_SECONDS,
-    });
-  } else {
-    res.cookies.set({
-      name: DEMO_SESSION_COOKIE,
-      value: cookieToSet.value,
-      httpOnly: true,
-      secure: false,
-      sameSite: 'lax',
-      path: '/',
-      maxAge: SESSION_TTL_SECONDS,
-    });
-  }
+  const { security } = cookieToSet;
+  res.cookies.set({
+    name: DEMO_SESSION_COOKIE,
+    value: cookieToSet.value,
+    httpOnly: true,
+    secure: security.secure,
+    sameSite: security.sameSite,
+    ...(security.partitioned ? { partitioned: true } : {}),
+    path: '/',
+    maxAge: SESSION_TTL_SECONDS,
+  });
 
   return res;
 }
 
 export function clearSessionCookie<T>(
   res: NextResponse<T>,
-  isHttps: boolean
+  securityOrIsHttps: CookieSecurityAttributes | boolean
 ): NextResponse<T> {
-  if (isHttps) {
-    res.cookies.set({
-      name: DEMO_SESSION_COOKIE,
-      value: '',
-      httpOnly: true,
-      secure: true,
-      sameSite: 'none',
-      partitioned: true,
-      path: '/',
-      maxAge: 0,
-    });
-  } else {
-    res.cookies.set({
-      name: DEMO_SESSION_COOKIE,
-      value: '',
-      httpOnly: true,
-      secure: false,
-      sameSite: 'lax',
-      path: '/',
-      maxAge: 0,
-    });
-  }
+  const security: CookieSecurityAttributes =
+    typeof securityOrIsHttps === 'boolean'
+      ? {
+          secure: securityOrIsHttps,
+          sameSite: securityOrIsHttps ? 'none' : 'lax',
+          partitioned: securityOrIsHttps,
+        }
+      : securityOrIsHttps;
+
+  res.cookies.set({
+    name: DEMO_SESSION_COOKIE,
+    value: '',
+    httpOnly: true,
+    secure: security.secure,
+    sameSite: security.sameSite,
+    ...(security.partitioned ? { partitioned: true } : {}),
+    path: '/',
+    maxAge: 0,
+  });
+
   return res;
 }

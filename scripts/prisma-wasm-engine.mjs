@@ -1,9 +1,18 @@
 #!/usr/bin/env node
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import readline from 'node:readline';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
+
+let lastWasmPanicMessage = null;
+globalThis.PRISMA_WASM_PANIC_REGISTRY = {
+  set_message(msg) {
+    lastWasmPanicMessage = String(msg);
+  },
+};
 
 const argv = process.argv.slice(2);
 const __filename = fileURLToPath(import.meta.url);
@@ -39,7 +48,8 @@ const sewDir = path.join(
   '@prisma',
   'schema-engine-wasm'
 );
-const sewBg = await import(path.join(sewDir, 'schema_engine_bg.js'));
+const sewBgUrl = pathToFileURL(path.join(sewDir, 'schema_engine_bg.js')).href;
+const sewBg = await import(sewBgUrl);
 const wasmBytes = fs.readFileSync(path.join(sewDir, 'schema_engine_bg.wasm'));
 const wasmModule = new WebAssembly.Module(wasmBytes);
 const wasmInstance = new WebAssembly.Instance(wasmModule, {
@@ -74,11 +84,75 @@ for (let i = 0; i < argv.length; i += 1) {
 const { Client, Pool } = require('pg');
 const { PrismaPg } = require('@prisma/adapter-pg');
 const {
+  ColumnTypeEnum,
   bindMigrationAwareSqlAdapterFactory,
 } = require('@prisma/driver-adapter-utils');
 
 const DEFAULT_DB_URL =
   'postgresql://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable';
+
+// PostgreSQL internal single-byte system catalog type `"char"` (OID 18, used in pg_constraint.contype,
+// pg_class.relkind, pg_attribute.attidentity/attgenerated) must deserialize as ColumnTypeEnum.Character (6)
+// for sql-schema-describer's `.as_char()`, whereas @prisma/adapter-pg@7.10.1 omits OID 18 in fieldToColumnType.
+const PG_INTERNAL_CHAR_OID = 18;
+const PG_BPCHAR_OID = 1042;
+
+function wrapQueryableWithCatalogCharSupport(adapter) {
+  if (!adapter || adapter.__dzCatalogCharWrapped) {
+    return adapter;
+  }
+  adapter.__dzCatalogCharWrapped = true;
+
+  const origPerformIO = adapter.performIO.bind(adapter);
+  const origQueryRaw = adapter.queryRaw.bind(adapter);
+  const origStartTx = adapter.startTransaction?.bind(adapter);
+  let queryQueue = Promise.resolve();
+
+  adapter.queryRaw = (query) => {
+    const run = async () => {
+      let charIndices = [];
+      adapter.performIO = async (q) => {
+        const res = await origPerformIO(q);
+        if (res && Array.isArray(res.fields)) {
+          charIndices = [];
+          res.fields.forEach((field, idx) => {
+            if (field && field.dataTypeID === PG_INTERNAL_CHAR_OID) {
+              field.dataTypeID = PG_BPCHAR_OID;
+              charIndices.push(idx);
+            }
+          });
+        }
+        return res;
+      };
+      try {
+        const out = await origQueryRaw(query);
+        if (charIndices.length > 0 && out && Array.isArray(out.columnTypes)) {
+          for (const idx of charIndices) {
+            if (idx < out.columnTypes.length) {
+              out.columnTypes[idx] = ColumnTypeEnum.Character;
+            }
+          }
+        }
+        return out;
+      } finally {
+        adapter.performIO = origPerformIO;
+      }
+    };
+
+    const next = queryQueue.then(run);
+    queryQueue = next.catch(() => {});
+    return next;
+  };
+
+  if (origStartTx) {
+    adapter.startTransaction = async (...args) => {
+      const tx = await origStartTx(...args);
+      return wrapQueryableWithCatalogCharSupport(tx);
+    };
+  }
+
+  return adapter;
+}
 
 function extractConnectionUrl(params) {
   if (typeof cliDatasource === 'string') return cliDatasource;
@@ -89,6 +163,46 @@ function extractConnectionUrl(params) {
   if (params?.to?.url) return params.to.url;
   if (params?.from?.url) return params.from.url;
   return process.env.DATABASE_URL || DEFAULT_DB_URL;
+}
+
+function normalizeDbUrlIdentity(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    const host =
+      parsed.hostname === 'localhost' ? '127.0.0.1' : parsed.hostname;
+    const port = parsed.port || '5432';
+    const db =
+      decodeURIComponent(parsed.pathname.replace(/^\//, '')) || 'postgres';
+    const schema = parsed.searchParams.get('schema') || 'public';
+    return `${host}:${port}/${db}?schema=${schema}`;
+  } catch {
+    return String(rawUrl).trim();
+  }
+}
+
+function isLocalhostUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    return (
+      parsed.hostname === '127.0.0.1' ||
+      parsed.hostname === 'localhost' ||
+      parsed.hostname === '::1'
+    );
+  } catch {
+    return false;
+  }
+}
+
+function allocateLoopbackPort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+    srv.on('error', reject);
+  });
 }
 
 if (cliSubcommand) {
@@ -114,13 +228,17 @@ if (cliSubcommand) {
         connectionTimeoutMillis: 8000,
       });
       await client.connect();
-      const existsRes = await client.query(
-        'SELECT 1 FROM pg_database WHERE datname = $1',
-        [dbName]
-      );
-      if (existsRes.rowCount === 0) {
-        const escaped = dbName.replace(/"/g, '""');
-        await client.query(`CREATE DATABASE "${escaped}"`);
+      const verRes = await client.query('SELECT version() AS v');
+      const isPglite = /wasm32|emcc/i.test(String(verRes.rows[0]?.v ?? ''));
+      if (!isPglite) {
+        const existsRes = await client.query(
+          'SELECT 1 FROM pg_database WHERE datname = $1',
+          [dbName]
+        );
+        if (existsRes.rowCount === 0) {
+          const escaped = dbName.replace(/"/g, '""');
+          await client.query(`CREATE DATABASE "${escaped}"`);
+        }
       }
       await client.end();
       process.exit(0);
@@ -144,6 +262,207 @@ if (cliSubcommand) {
 const initialDatamodels = datamodelPaths
   .filter((p) => fs.existsSync(p))
   .map((p) => [p, fs.readFileSync(p, 'utf8')]);
+
+const activeShadowCleanups = new Set();
+
+async function createEphemeralPgliteShadowAdapter() {
+  const pgliteModUrl = pathToFileURL(
+    require.resolve('@electric-sql/pglite')
+  ).href;
+  const pgliteSocketModUrl = pathToFileURL(
+    require.resolve('@electric-sql/pglite-socket')
+  ).href;
+  const { PGlite } = await import(pgliteModUrl);
+  const { PGLiteSocketServer } = await import(pgliteSocketModUrl);
+
+  const shadowPort = await allocateLoopbackPort();
+  // Pure in-memory PGlite instance (no dataDir) — 100% isolated from any live/user database
+  const shadowDb = await PGlite.create();
+  const shadowServer = new PGLiteSocketServer({
+    db: shadowDb,
+    host: '127.0.0.1',
+    port: shadowPort,
+    maxConnections: 4,
+  });
+  await shadowServer.start();
+
+  const shadowUrl = `postgresql://postgres:postgres@127.0.0.1:${shadowPort}/postgres?sslmode=disable`;
+  const shadowPool = new Pool({
+    connectionString: shadowUrl,
+    max: 1,
+    idleTimeoutMillis: 10000,
+    connectionTimeoutMillis: 10000,
+  });
+
+  const shadowFactory = new PrismaPg(shadowPool);
+  const shadowAdapter = wrapQueryableWithCatalogCharSupport(
+    await shadowFactory.connect()
+  );
+
+  let cleaned = false;
+  const cleanup = async () => {
+    if (cleaned) return;
+    cleaned = true;
+    activeShadowCleanups.delete(cleanup);
+    try {
+      await shadowAdapter.dispose();
+    } catch {
+      // ignore
+    }
+    await shadowPool.end().catch(() => {});
+    await shadowServer.stop().catch(() => {});
+    await shadowDb.close().catch(() => {});
+  };
+  activeShadowCleanups.add(cleanup);
+
+  return new Proxy(shadowAdapter, {
+    get(target, prop, receiver) {
+      if (prop === 'dispose') {
+        return cleanup;
+      }
+      const val = Reflect.get(target, prop, receiver);
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+  });
+}
+
+function createIsolatedMigrationAdapterFactory(connectionString, mainPool) {
+  const baseFactory = new PrismaPg(mainPool);
+
+  const customFactory = {
+    adapterName: baseFactory.adapterName,
+    provider: baseFactory.provider,
+    connect: async () =>
+      wrapQueryableWithCatalogCharSupport(await baseFactory.connect()),
+    connectToShadowDb: async () => {
+      const explicitShadowUrl = process.env.SHADOW_DATABASE_URL?.trim();
+      if (explicitShadowUrl) {
+        if (
+          normalizeDbUrlIdentity(explicitShadowUrl) ===
+          normalizeDbUrlIdentity(connectionString)
+        ) {
+          throw new Error(
+            'SHADOW_DATABASE_URL must never point to the primary DATABASE_URL.'
+          );
+        }
+        const explicitPool = new Pool({
+          connectionString: explicitShadowUrl,
+          max: 1,
+          idleTimeoutMillis: 10000,
+          connectionTimeoutMillis: 10000,
+        });
+        const explicitAdapter = wrapQueryableWithCatalogCharSupport(
+          await new PrismaPg(explicitPool).connect()
+        );
+        let disposed = false;
+        const disposeExplicit = async () => {
+          if (disposed) return;
+          disposed = true;
+          activeShadowCleanups.delete(disposeExplicit);
+          await explicitAdapter.dispose().catch(() => {});
+          await explicitPool.end().catch(() => {});
+        };
+        activeShadowCleanups.add(disposeExplicit);
+        return new Proxy(explicitAdapter, {
+          get(target, prop, receiver) {
+            if (prop === 'dispose') return disposeExplicit;
+            const val = Reflect.get(target, prop, receiver);
+            return typeof val === 'function' ? val.bind(target) : val;
+          },
+        });
+      }
+
+      // Probe server flavor via read-only SELECT without running DDL on the primary DB
+      let useEphemeralPglite = false;
+      let mainDbName = 'postgres';
+      try {
+        const probe = await mainPool.query(
+          "SELECT version() AS v, current_database() AS db, current_setting('data_directory', true) AS dd"
+        );
+        const row = probe.rows[0] ?? {};
+        mainDbName = String(row.db || 'postgres');
+        const ver = String(row.v || '');
+        const dd = String(row.dd || '');
+        if (/wasm32|emcc/i.test(ver) || dd.startsWith('/pglite')) {
+          useEphemeralPglite = true;
+        }
+      } catch (err) {
+        if (isLocalhostUrl(connectionString)) {
+          useEphemeralPglite = true;
+        } else {
+          throw err;
+        }
+      }
+
+      if (useEphemeralPglite) {
+        return createEphemeralPgliteShadowAdapter();
+      }
+
+      // External multi-database PostgreSQL server: create a dedicated temporary database
+      // and verify current_database() != mainDbName before returning the shadow adapter.
+      const shadowDbName = `prisma_migrate_shadow_db_${crypto.randomUUID()}`;
+      const escapedShadowDb = shadowDbName.replace(/"/g, '""');
+      await mainPool.query(`CREATE DATABASE "${escapedShadowDb}"`);
+
+      const shadowParsedUrl = new URL(connectionString);
+      shadowParsedUrl.pathname = `/${encodeURIComponent(shadowDbName)}`;
+      const shadowPool = new Pool({
+        connectionString: shadowParsedUrl.toString(),
+        max: 1,
+        idleTimeoutMillis: 10000,
+        connectionTimeoutMillis: 10000,
+      });
+
+      try {
+        const verifyRes = await shadowPool.query(
+          'SELECT current_database() AS db'
+        );
+        const connectedDb = String(verifyRes.rows[0]?.db || '');
+        if (connectedDb !== shadowDbName || connectedDb === mainDbName) {
+          throw new Error(
+            `Shadow database isolation check failed: expected "${shadowDbName}", connected to "${connectedDb}".`
+          );
+        }
+      } catch (err) {
+        await shadowPool.end().catch(() => {});
+        await mainPool
+          .query(`DROP DATABASE IF EXISTS "${escapedShadowDb}"`)
+          .catch(() => {});
+        throw err;
+      }
+
+      const extShadowAdapter = wrapQueryableWithCatalogCharSupport(
+        await new PrismaPg(shadowPool).connect()
+      );
+      let disposed = false;
+      const disposeExternalShadow = async () => {
+        if (disposed) return;
+        disposed = true;
+        activeShadowCleanups.delete(disposeExternalShadow);
+        await extShadowAdapter.dispose().catch(() => {});
+        await shadowPool.end().catch(() => {});
+        await mainPool
+          .query(`DROP DATABASE IF EXISTS "${escapedShadowDb}"`)
+          .catch(() => {});
+      };
+      activeShadowCleanups.add(disposeExternalShadow);
+
+      return new Proxy(extShadowAdapter, {
+        get(target, prop, receiver) {
+          if (prop === 'dispose') return disposeExternalShadow;
+          const val = Reflect.get(target, prop, receiver);
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+    },
+  };
+
+  for (const sym of Object.getOwnPropertySymbols(baseFactory)) {
+    customFactory[sym] = baseFactory[sym];
+  }
+
+  return bindMigrationAwareSqlAdapterFactory(customFactory);
+}
 
 let activePool = null;
 let activeEngine = null;
@@ -173,8 +492,9 @@ async function getEngine(connectionString) {
     idleTimeoutMillis: 10000,
     connectionTimeoutMillis: 10000,
   });
-  const adapterFactory = bindMigrationAwareSqlAdapterFactory(
-    new PrismaPg(activePool)
+  const adapterFactory = createIsolatedMigrationAdapterFactory(
+    connectionString,
+    activePool
   );
   activeEngine = await sewBg.SchemaEngine.new(
     {
@@ -208,13 +528,97 @@ function sendPrintToHost(content) {
   });
 }
 
+function formatMigrationTimestamp(date = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return (
+    String(date.getUTCFullYear()) +
+    pad(date.getUTCMonth() + 1) +
+    pad(date.getUTCDate()) +
+    pad(date.getUTCHours()) +
+    pad(date.getUTCMinutes()) +
+    pad(date.getUTCSeconds())
+  );
+}
+
+function sanitizeMigrationSlug(rawName) {
+  return (
+    String(rawName || 'migration')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_]+/g, '_')
+      .replace(/^_+|_+$/g, '') || 'migration'
+  );
+}
+
+async function computeShadowDiffScript(engine, migrationsList, schema, filters) {
+  const res = await engine.diff({
+    from: {
+      tag: 'migrations',
+      ...migrationsList,
+    },
+    to: {
+      tag: 'schemaDatamodel',
+      ...schema,
+    },
+    script: true,
+    exitCode: true,
+    filters: filters ?? { externalTables: [], externalEnums: [] },
+  });
+
+  const sql = typeof res?.stdout === 'string' ? res.stdout : '';
+  const statements = sql
+    .split(';')
+    .map((s) =>
+      s
+        .split('\n')
+        .filter((line) => !line.trim().startsWith('--'))
+        .join('\n')
+        .trim()
+    )
+    .filter((s) => s.length > 0);
+
+  return {
+    exitCode: res?.exitCode ?? 0,
+    sql,
+    statements,
+  };
+}
+
 async function dispatchRpc(method, params) {
+  lastWasmPanicMessage = null;
   const engine = await getEngine(extractConnectionUrl(params));
   switch (method) {
     case 'applyMigrations':
       return engine.applyMigrations(params);
-    case 'createMigration':
-      return engine.createMigration(params);
+    case 'createMigration': {
+      try {
+        return await engine.createMigration(params);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!msg.includes('PostgreSQL shadow DB must be provided')) {
+          throw err;
+        }
+        const diffOut = await computeShadowDiffScript(
+          engine,
+          params.migrationsList,
+          params.schema,
+          params.filters
+        );
+        const generatedMigrationName = `${formatMigrationTimestamp()}_${sanitizeMigrationSlug(params.migrationName)}`;
+        const hasChanges =
+          diffOut.exitCode === 2 && diffOut.statements.length > 0;
+        return {
+          connectorType: 'postgresql',
+          generatedMigrationName,
+          migrationScript: hasChanges
+            ? diffOut.sql
+            : params.draft
+              ? '-- This is an empty migration.\n'
+              : null,
+          extension: 'sql',
+        };
+      }
+    }
     case 'dbExecute': {
       await engine.dbExecute(params);
       return {};
@@ -235,8 +639,36 @@ async function dispatchRpc(method, params) {
     }
     case 'ensureConnectionValidity':
       return engine.ensureConnectionValidity(params);
-    case 'evaluateDataLoss':
-      return engine.evaluateDataLoss(params);
+    case 'evaluateDataLoss': {
+      try {
+        return await engine.evaluateDataLoss(params);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!msg.includes('PostgreSQL shadow DB must be provided')) {
+          throw err;
+        }
+        const diffOut = await computeShadowDiffScript(
+          engine,
+          params.migrationsList,
+          params.schema,
+          params.filters
+        );
+        const warnings = [];
+        diffOut.statements.forEach((stmt, idx) => {
+          if (/\bDROP\s+(TABLE|COLUMN)\b/i.test(stmt)) {
+            warnings.push({
+              stepIndex: idx,
+              message: `Statement may drop existing data: ${stmt.slice(0, 120)}`,
+            });
+          }
+        });
+        return {
+          migrationSteps: diffOut.statements.length,
+          unexecutableSteps: [],
+          warnings,
+        };
+      }
+    }
     case 'getDatabaseVersion':
       return engine.version(params ?? null);
     case 'introspect':
@@ -289,8 +721,13 @@ function handleInputLine(line) {
         })}\n`
       );
     } catch (err) {
-      const rawMessage = err instanceof Error ? err.message : String(err);
-      let errorData = { is_panic: false, message: rawMessage };
+      const rawMessage =
+        lastWasmPanicMessage ||
+        (err instanceof Error ? err.message : String(err));
+      let errorData = {
+        is_panic: Boolean(lastWasmPanicMessage),
+        message: rawMessage,
+      };
       try {
         const parsed = JSON.parse(rawMessage);
         if (parsed && typeof parsed === 'object' && parsed.message) {
@@ -321,6 +758,9 @@ function handleInputLine(line) {
 
 async function handleClose() {
   await processingChain;
+  for (const cleanup of [...activeShadowCleanups]) {
+    await cleanup().catch(() => {});
+  }
   if (activeEngine) {
     try {
       activeEngine.free();

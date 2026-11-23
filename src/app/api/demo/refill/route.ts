@@ -1,10 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { APP_CONFIG } from '@/lib/config';
-import { requireActiveDemoUser } from '@/lib/auth-session';
+import {
+  loadVerifiedDemoSessionUser,
+  precheckMutatingSessionAndRateLimit,
+} from '@/lib/auth-session';
 import { runUserMutationTransaction } from '@/lib/prisma';
 import {
-  enforceRateLimitResponse,
+  MAX_JSON_BODY_BYTES,
   guardStateMutatingRequest,
+  readBoundedBodyText,
 } from '@/lib/security';
 import {
   parseIdempotencyKey,
@@ -16,6 +20,11 @@ export const dynamic = 'force-dynamic';
 const ALLOWED_DEMO_PACKS = new Set([1500, 2500, 10000]);
 const MAX_DEMO_BALANCE = 250_000;
 const ALLOWED_BODY_KEYS = new Set(['amount']);
+const RATE_LIMIT_CONFIG = {
+  scope: 'demo-refill',
+  limit: 15,
+  windowMs: 60_000,
+} as const;
 
 interface RefillBody {
   amount?: unknown;
@@ -25,11 +34,17 @@ export async function POST(req: NextRequest) {
   const guardError = guardStateMutatingRequest(req);
   if (guardError) return guardError;
 
+  const preAuth = precheckMutatingSessionAndRateLimit(req, RATE_LIMIT_CONFIG);
+  if (!preAuth.ok) return preAuth.response;
+
   const idemParsed = parseIdempotencyKey(req);
   if (!idemParsed.ok) return idemParsed.response;
 
+  const bodyRes = await readBoundedBodyText(req, MAX_JSON_BODY_BYTES);
+  if (!bodyRes.ok) return bodyRes.response;
+
   let requestedAmount: number = APP_CONFIG.freeRefillAmount;
-  const rawText = await req.text();
+  const rawText = bodyRes.text;
 
   if (rawText.trim().length > 0) {
     let parsed: unknown;
@@ -88,18 +103,14 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const auth = await requireActiveDemoUser(req);
+  const auth = await loadVerifiedDemoSessionUser(
+    req,
+    preAuth.tokenHash,
+    RATE_LIMIT_CONFIG
+  );
   if (!auth.ok) return auth.response;
 
   const { user } = auth;
-
-  const rl = enforceRateLimitResponse({
-    scope: 'demo-refill',
-    subject: user.id,
-    limit: 15,
-    windowMs: 60_000,
-  });
-  if (rl) return rl;
 
   const txResult = await runUserMutationTransaction(user.id, async (tx) =>
     withIdempotency(tx, {
